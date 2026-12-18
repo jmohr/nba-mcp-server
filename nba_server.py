@@ -15,6 +15,7 @@ from pydantic import AfterValidator, Field
 from requests.exceptions import RequestException, Timeout
 
 from config import Detail, Limit, Offset, settings
+from play_by_play import FeedCache, Filters, read_plays
 from responses import Row, page, single
 from roster import default_cache, normalize
 
@@ -23,10 +24,12 @@ mcp = MCPServer(
     instructions=(
         "Read compact/standard rows in columns order. Use full for all fields, "
         "not all pages. When has_more is true and more rows are needed, repeat "
-        "the same query with offset=next_offset. Live results may change between calls."
+        "the same query with offset=next_offset. For play-by-play updates use "
+        "cursor=next_cursor instead, keeping the same game and filters."
     ),
 )
 rosters = default_cache()
+play_feeds = FeedCache(settings.live_cache_seconds)
 TIMEOUT = 30
 
 
@@ -217,24 +220,35 @@ def nba_live_boxscore(
 def nba_live_play_by_play(
     game_id: GameId,
     detail: Detail = settings.default_detail,
-    limit: Limit = 20,
+    limit: Limit = settings.pbp_default_limit,
     offset: Offset = 0,
+    cursor: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
+    since_action_number: Annotated[int, Field(ge=0)] | None = None,
+    period: Annotated[int, Field(ge=1)] | None = None,
+    player_id: NBAId | None = None,
+    team_id: NBAId | None = None,
+    scoring_only: bool = False,
 ) -> CallToolResult:
-    """Get the newest plays first. Offsets refer to the current game snapshot."""
-    data = _fetch(live.PlayByPlay, raw=True, game_id=game_id)
-    game = data["game"]
-    metadata = {"gameId": game_id}
-    if detail == "full":
-        metadata.update({k: v for k, v in game.items() if k != "actions"})
-        metadata["meta"] = data.get("meta")
-    return page(
-        list(reversed(game["actions"])),
-        detail,
-        limit,
-        offset,
-        compact="actionNumber period clock teamTricode description scoreHome scoreAway",
-        extra="actionType subType personId playerName",
-        metadata=metadata,
+    """Snapshot: newest plays first, next_offset for older history only.
+    For live updates pass next_cursor as cursor with the same game and filters.
+    Updates are oldest first; while has_more, continue with next_cursor, not offset.
+    Omit cursor to resync. Alternatively resume after an exact since_action_number.
+    """
+    return read_plays(
+        game_id,
+        cache=play_feeds,
+        fetch=lambda: _fetch(live.PlayByPlay, raw=True, game_id=game_id),
+        detail=detail,
+        limit=limit,
+        offset=offset,
+        cursor=cursor,
+        since_action_number=since_action_number,
+        filters=Filters(
+            period=period,
+            player_id=int(player_id) if player_id is not None else None,
+            team_id=int(team_id) if team_id is not None else None,
+            scoring_only=scoring_only,
+        ),
     )
 
 
