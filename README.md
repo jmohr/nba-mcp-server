@@ -58,7 +58,7 @@ Instead of installing Python locally, build the image with `docker build -t nba-
 
 ### Cherry Studio with Docker
 
-Start Docker Desktop. For a new install or an upgrade from the 20-tool version, build the image from the repository root:
+Start Docker Desktop. For a new install or after updating this checkout, build the image from the repository root:
 
 ```sh
 docker build -t nba-mcp-server:local-test .
@@ -85,13 +85,67 @@ Cherry Studio starts the container over stdio. No port, server URL or manually s
 
 See [Cherry Studio's MCP guide](https://www.cherryai.com/docs/en/advanced-basic/extensions/mcp/) for more on enabling tools.
 
+## Response format, detail and budgets
+
+**Client migration:** By default, parse `content[0].text` as JSON. Each successful call returns one minified text block, without the duplicate `structuredContent` copy. Tools that previously returned a list or raw NBA feed now return pages. This is a change to the response shape, not the tool names. The two small summaries, `nba_refresh_roster` and `nba_player_recent_averages`, return single objects without paging controls.
+
+For the other 19 tools, choose `detail` per call or set a server default:
+
+| Detail | What's included |
+| --- | --- |
+| `compact` (default) | Essential fields, with one `columns` header shared by all rows. |
+| `standard` | The same table with additional fields, such as division ranks and streaks for standings. |
+| `full` | All record fields as JSON objects in `rows`, including nested data. Still paginated. |
+
+For example, call `nba_list_active_players` with `{"team_name":"DEN","detail":"compact","limit":1}`. A response might look like:
+
+```json
+{
+  "roster_source": "cache",
+  "roster_as_of": "2026-12-18T19:30:04+00:00",
+  "detail": "compact",
+  "total": 18,
+  "offset": 0,
+  "columns": ["id", "full_name", "team_abbreviation"],
+  "rows": [[203999, "Nikola Jokić", "DEN"]],
+  "returned": 1,
+  "has_more": true,
+  "next_offset": 1
+}
+```
+
+When `has_more` is true, repeat the same request with `offset` set to `next_offset`. Don't advance by the requested `limit`: the character budget may fit fewer records. The last page has `next_offset: null`. Offsets are zero-based. Each call reads the current data, so live pages can shift as plays arrive. **Play-by-play now starts with the latest 20 plays, newest first.** An offset isn't a live update cursor.
+
+For multi-table stats, the `table` field identifies each record's source. Use `full` for auxiliary tables such as career rankings, available seasons and date-specific broadcasters. Full box scores have separate game, team and player records. `total` counts records in the selected view, not necessarily games.
+
+### Server defaults
+
+| Environment variable | Default | Allowed values |
+| --- | --- | --- |
+| `NBA_MCP_DEFAULT_DETAIL` | `compact` | `compact`, `standard`, `full` |
+| `NBA_MCP_MAX_RESPONSE_CHARS` | `12000` | Positive integer. Counts the JSON text, including page metadata, in UTF-16 units. |
+| `NBA_MCP_DEFAULT_PAGE_SIZE` | `100` | 1 to 1000. Search and play-by-play default to 20; league leaders default to 10. Search and leaders cap `limit` at 100. |
+| `NBA_MCP_RESPONSE_FORMAT` | `text` | `text` or `structured`. The latter also sends the same object in `structuredContent` for clients that require it. It does not restore the old schemas. |
+
+The budget applies to the combined payload, including both copies and the separating newline in structured mode. It excludes JSON-RPC framing. Pages end at whole records. If even one record plus its metadata cannot fit, the tool reports an error instead of cutting the JSON or returning an unusable continuation. Try `compact` or increase the budget.
+
+Settings are validated at startup. For Docker, add each `-e` and its value as separate arguments **before** the image name. For example, to use standard detail and a 10,000-character budget with Cherry Studio:
+
+```json
+["run", "--rm", "-i", "--pull=never", "-v", "nba-mcp-roster:/cache",
+ "-e", "NBA_MCP_DEFAULT_DETAIL=standard", "-e", "NBA_MCP_MAX_RESPONSE_CHARS=10000",
+ "nba-mcp-server:local-test"]
+```
+
+In the manual Arguments field, enter one argument per line without quotes, commas or leading spaces. Restart the server after changing settings. No rebuild is needed for environment changes.
+
 ## Roster sync and offline access
 
 The first player search or roster lookup fetches the current season from NBA.com's `CommonAllPlayers` endpoint. Both tools reuse the snapshot for six hours. The next lookup after expiry triggers a refresh, not a background job. A roster change doesn't require a new package or image.
 
 Ask “Use `nba_refresh_roster`, then list the players on the Nuggets” to force an update. Check `refreshed`, `active_count`, `fetched_at` (UTC) and `persisted` in the refresh result. A successful fetch still works in memory if the cache directory isn't writable.
 
-Search and roster rows include `roster_source` and `roster_as_of`. If NBA.com times out or returns invalid data, the server keeps the last valid snapshot and waits five minutes before retrying automatically. Manual refresh bypasses this delay.
+Search and roster results include `roster_source` and `roster_as_of` once per nonempty page. If NBA.com times out or returns invalid data, the server keeps the last valid snapshot and waits five minutes before retrying automatically. Manual refresh bypasses this delay.
 
 | Source | What it means |
 | --- | --- |
@@ -126,7 +180,7 @@ Player and team IDs accept numbers or digit strings. **Game IDs must be 10-digit
 | Team and league tool | What it returns |
 | --- | --- |
 | `nba_team_game_logs_by_name` | Season results by `team_name`, e.g. `Lakers` or `LAL`. |
-| `nba_fetch_game_results` | Full team lines for `team_id` between the earliest and latest values in `dates`, inclusive. |
+| `nba_fetch_game_results` | Team lines for `team_id` between the earliest and latest values in `dates`, inclusive. |
 | `nba_team_head_to_head` | Games against `opponent_name` from the perspective of `team_name`. |
 | `nba_team_standings` | Season records, conference seeds and division and league rankings. |
 | `nba_team_stats_by_name` | Year-by-year franchise stats in `PerGame` or `Totals` mode. |
@@ -137,7 +191,7 @@ Player and team IDs accept numbers or digit strings. **Game IDs must be 10-digit
 | --- | --- |
 | `nba_live_scoreboard` | Today's or latest scoreboard, with game IDs. |
 | `nba_live_boxscore` | Live team and player stats for a `game_id`. |
-| `nba_live_play_by_play` | Chronological actions for a `game_id`. |
+| `nba_live_play_by_play` | Latest actions for a `game_id`, newest first. |
 | `nba_list_todays_games` | Schedule and scores for any `game_date`. Uses ScoreboardV3; read `GameHeader` and `LineScore` using `gameId`. |
 
 ## Data and troubleshooting

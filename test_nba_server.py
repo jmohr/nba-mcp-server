@@ -18,6 +18,17 @@ import nba_server as nba
 from roster import RosterCache
 
 
+def payload(result):
+    return json.loads(result.content[0].text)
+
+
+def records(result):
+    data = payload(result)
+    if "columns" not in data:
+        return data["rows"]
+    return [dict(zip(data["columns"], row, strict=True)) for row in data["rows"]]
+
+
 def response(payload):
     return NBAStatsResponse(json.dumps(payload), 200, "https://stats.nba.com")
 
@@ -69,6 +80,7 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
             "nba_player_game_logs",
             {
                 "player_id": 2544,
+                "detail": "full",
                 "date_range": ["2024-12-25", "2024-12-24"],
             },
         )
@@ -76,9 +88,7 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.params["PlayerID"], "2544")
         self.assertEqual(self.params["DateFrom"], "2024-12-24")
         self.assertEqual(self.params["DateTo"], "2024-12-25")
-        self.assertEqual(
-            result.structured_content["result"], [game(25, PTS=31), game(24, PTS=17)]
-        )
+        self.assertEqual(records(result), [game(25, PTS=31), game(24, PTS=17)])
 
     def test_team_total_cannot_be_returned_as_a_player_line(self):
         self.request.return_value = table(
@@ -90,7 +100,9 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
         day = date(2024, 12, 25)
         with self.assertRaisesRegex(ToolError, "PLAYER_ID"):
             nba.nba_player_game_logs("2544", [day, day])
-        self.assertEqual(nba.nba_fetch_game_results("1610612747", [day])[0]["PTS"], 115)
+        self.assertEqual(
+            records(nba.nba_fetch_game_results("1610612747", [day]))[0]["PTS"], 115
+        )
         self.assertEqual(self.params["PlayerOrTeam"], "T")
         self.assertEqual(self.params["TeamID"], "1610612747")
 
@@ -115,7 +127,8 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request.call_args.kwargs["endpoint"], "scoreboardv3")
         self.assertEqual(self.params, {"GameDate": "2025-12-25", "LeagueID": "00"})
         self.assertEqual(
-            [row["score"] for row in result.structured_content["LineScore"]], [126, 124]
+            [row["score"] for row in records(result) if row["table"] == "LineScore"],
+            [126, 124],
         )
 
     def test_recent_averages_use_last_appearances_and_weight_shots(self):
@@ -123,7 +136,7 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
         rows.extend(game(i, PTS=2, FGM=1, FGA=1, FTA=0, FTM=0) for i in range(2, 6))
         rows.append(game(10, PTS=4, FGM=2, FGA=6, FTA=0, FTM=0))
         self.request.return_value = table("LeagueGameFinderResults", rows)
-        result = nba.nba_player_recent_averages(2544, season="2024-25")
+        result = payload(nba.nba_player_recent_averages(2544, season="2024-25"))
         self.assertEqual(self.params["Season"], "2024-25")
         self.assertEqual(result["GP"], 5)
         self.assertEqual(result["PTS"], 2.4)
@@ -142,7 +155,7 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
             result = nba.nba_player_season_stats(
                 2544, "2024-25", measure_type="Advanced"
             )
-            self.assertEqual(result, [{"OFF_RATING": 112.7}])
+            self.assertEqual(records(result), [{"OFF_RATING": 112.7}])
             self.assertEqual(
                 dashboard.call_args.kwargs["measure_type_detailed"], "Advanced"
             )
@@ -152,10 +165,17 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             nba.stats, "PlayerDashboardByShootingSplits", autospec=True
         ) as dashboard:
-            splits = {"ShotAreaPlayerDashboard": [], "Shot5FTPlayerDashboard": []}
+            splits = {
+                "ShotAreaPlayerDashboard": [{"FGM": 2}],
+                "Shot5FTPlayerDashboard": [{"FGM": 5}],
+            }
             dashboard.return_value.get_normalized_dict.return_value = splits
             self.assertEqual(
-                nba.nba_player_shooting_splits(2544, "2024-25", "Playoffs"), splits
+                records(nba.nba_player_shooting_splits(2544, "2024-25", "Playoffs")),
+                [
+                    {"table": "ShotAreaPlayerDashboard", "FGM": 2},
+                    {"table": "Shot5FTPlayerDashboard", "FGM": 5},
+                ],
             )
             self.assertEqual(
                 dashboard.call_args.kwargs["season_type_playoffs"], "Playoffs"
@@ -165,7 +185,7 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
         for rows in ([], [game(1, PTS=25)]):
             with self.subTest(rows=rows):
                 self.request.return_value = table("LeagueGameFinderResults", rows)
-                result = nba.nba_player_recent_averages(2544, last_n=20)
+                result = payload(nba.nba_player_recent_averages(2544, last_n=20))
                 self.assertEqual(result["GP"], len(rows))
                 self.assertEqual(result.get("PTS"), 25 if rows else None)
 
@@ -177,20 +197,20 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
                 [game(2, 201939, 1610612744), game(3, 201939)],
             ),
         ]
-        pairs = nba.nba_player_head_to_head(2544, "201939")
+        pairs = records(nba.nba_player_head_to_head(2544, "201939", detail="full"))
         self.assertEqual(
             pairs, [{"player": game(2), "opponent": game(2, 201939, 1610612744)}]
         )
 
     def test_team_matchups_resolve_abbreviations_and_opponent(self):
         self.request.return_value = table("LeagueGameFinderResults", [])
-        self.assertEqual(nba.nba_team_head_to_head("LAL", "Warriors"), [])
+        self.assertEqual(records(nba.nba_team_head_to_head("LAL", "Warriors")), [])
         self.assertEqual(self.params["TeamID"], "1610612747")
         self.assertEqual(self.params["VsTeamID"], "1610612744")
 
     def test_standings_convert_season_start_years(self):
         self.request.return_value = table("Standings", [{"TeamID": 1}])
-        rows = nba.nba_all_teams_stats(["1999", "2025"])
+        rows = records(nba.nba_all_teams_stats(["1999", "2025"]))
         seasons = [
             call.kwargs["parameters"]["Season"] for call in self.request.call_args_list
         ]
@@ -211,7 +231,7 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.request.return_value = table("LeagueDashPlayerStats", rows)
         leaders = nba.nba_league_leaders("AST", limit=1, min_games=10)
-        self.assertEqual(leaders, [rows[2]])
+        self.assertEqual(records(leaders), [rows[2]])
         self.assertEqual(
             self.request.call_args.kwargs["endpoint"], "leaguedashplayerstats"
         )
@@ -266,19 +286,25 @@ class RosterTests(unittest.TestCase):
         )
 
     def test_current_status_overrides_bundled_roster_and_preserves_history(self):
-        result = nba.nba_search_players("test rookie", active_only=True)
+        page = nba.nba_search_players(
+            "test rookie", active_only=True, detail="standard"
+        )
+        result = records(page)
         self.assertEqual([r["id"] for r in result], [9999999])
         self.assertEqual(result[0]["last_name"], "Róokie")
-        self.assertEqual(result[0]["roster_source"], "nba.com")
+        self.assertEqual(payload(page)["roster_source"], "nba.com")
         self.assertEqual(
-            nba.nba_list_active_players("Lakers")[0]["team_abbreviation"], "LAL"
+            records(nba.nba_list_active_players("Lakers"))[0]["team_abbreviation"],
+            "LAL",
         )
-        self.assertEqual(nba.nba_search_players("LeBron James", active_only=True), [])
-        self.assertEqual(nba.nba_search_players("Jokic", active_only=True), [])
-        james = nba.nba_search_players("LeBron James")
+        self.assertEqual(
+            records(nba.nba_search_players("LeBron James", active_only=True)), []
+        )
+        self.assertEqual(records(nba.nba_search_players("Jokic", active_only=True)), [])
+        james = records(nba.nba_search_players("LeBron James"))
         self.assertEqual(len(james), 1)
         self.assertFalse(james[0]["is_active"])
-        self.assertTrue(nba.nba_search_players("Michael Jordan"))
+        self.assertTrue(records(nba.nba_search_players("Michael Jordan")))
         self.request.assert_called_once()
         params = self.request.call_args.kwargs["parameters"]
         self.assertEqual(params["IsOnlyCurrentSeason"], 1)
@@ -298,13 +324,13 @@ class RosterTests(unittest.TestCase):
         nba.nba_list_active_players()
         traded = dict(self.rookie, TEAM_ID=1610612744, TEAM_ABBREVIATION="GSW")
         self.request.return_value = table("CommonAllPlayers", [traded])
-        status = nba.nba_refresh_roster()
+        status = payload(nba.nba_refresh_roster())
         self.assertTrue(status["refreshed"])
         self.assertTrue(status["persisted"])
         self.assertEqual(status["active_count"], 1)
-        self.assertEqual(nba.nba_list_active_players("LAL"), [])
+        self.assertEqual(records(nba.nba_list_active_players("LAL")), [])
         self.assertEqual(
-            nba.nba_list_active_players("GSW")[0]["id"], traded["PERSON_ID"]
+            records(nba.nba_list_active_players("GSW"))[0]["id"], traded["PERSON_ID"]
         )
         self.assertEqual(self.request.call_count, 2)
 
@@ -315,34 +341,34 @@ class RosterTests(unittest.TestCase):
         self.request.side_effect = Timeout()
         with self.assertLogs("roster", level="WARNING"):
             rows = nba.nba_list_active_players()
-        self.assertEqual(rows[0]["roster_source"], "stale_cache")
-        self.assertEqual(rows[0]["id"], 9999999)
+        self.assertEqual(payload(rows)["roster_source"], "stale_cache")
+        self.assertEqual(records(rows)[0]["id"], 9999999)
         nba.nba_list_active_players()
         self.assertEqual(self.request.call_count, 2)
         self.request.side_effect = None
         for bad in ([], [self.waived], [self.rookie, self.rookie], [{"PERSON_ID": 1}]):
             self.request.return_value = table("CommonAllPlayers", bad)
             with self.subTest(bad=bad), self.assertLogs("roster", level="WARNING"):
-                result = nba.nba_refresh_roster()
+                result = payload(nba.nba_refresh_roster())
                 self.assertFalse(result["refreshed"])
                 self.assertEqual(result["source"], "stale_cache")
                 self.assertEqual(self.cache.path.read_bytes(), original)
         self.request.return_value = table("CommonAllPlayers", [self.rookie])
-        self.assertTrue(nba.nba_refresh_roster()["refreshed"])
+        self.assertTrue(payload(nba.nba_refresh_roster())["refreshed"])
 
     def test_corrupt_file_and_timeout_fall_back_then_retry(self):
         self.cache.path.write_text("{")
         self.request.side_effect = Timeout()
         with self.assertLogs("roster", level="WARNING"):
             result = nba.nba_search_players("Jokic")
-        self.assertEqual(result[0]["roster_source"], "bundled")
-        self.assertEqual(result[0]["id"], 203999)
+        self.assertEqual(payload(result)["roster_source"], "bundled")
+        self.assertEqual(records(result)[0]["id"], 203999)
         with self.assertRaises(ToolError):
             nba.nba_list_active_players("LAL")
         self.request.assert_called_once()
         self.request.side_effect = None
         self.clock.return_value += timedelta(minutes=5)
-        self.assertEqual(nba.nba_list_active_players()[0]["id"], 9999999)
+        self.assertEqual(records(nba.nba_list_active_players())[0]["id"], 9999999)
 
     def test_offline_restart_uses_even_an_expired_snapshot(self):
         nba.nba_refresh_roster()
@@ -357,10 +383,10 @@ class RosterTests(unittest.TestCase):
             patch.object(self.cache, "_save", side_effect=PermissionError()),
             self.assertLogs("roster"),
         ):
-            status = nba.nba_refresh_roster()
+            status = payload(nba.nba_refresh_roster())
         self.assertTrue(status["refreshed"])
         self.assertFalse(status["persisted"])
-        self.assertEqual(nba.nba_list_active_players()[0]["id"], 9999999)
+        self.assertEqual(records(nba.nba_list_active_players())[0]["id"], 9999999)
         self.request.assert_called_once()
 
     def test_concurrent_first_lookups_share_one_request(self):
@@ -378,10 +404,12 @@ class SearchAndProtocolTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_literal_accent_insensitive_and_active_search(self):
-        self.assertEqual(nba.nba_search_players("Jokic")[0]["id"], 203999)
-        self.assertEqual(nba.nba_search_players(".*"), [])
-        self.assertTrue(nba.nba_search_players("Michael Jordan"))
-        self.assertEqual(nba.nba_search_players("Michael Jordan", active_only=True), [])
+        self.assertEqual(records(nba.nba_search_players("Jokic"))[0]["id"], 203999)
+        self.assertEqual(records(nba.nba_search_players(".*")), [])
+        self.assertTrue(records(nba.nba_search_players("Michael Jordan")))
+        self.assertEqual(
+            records(nba.nba_search_players("Michael Jordan", active_only=True)), []
+        )
 
     async def test_stdio_discovery_and_call(self):
         server = StdioServerParameters(
@@ -402,10 +430,10 @@ class SearchAndProtocolTests(unittest.IsolatedAsyncioTestCase):
                 <= names
             )
             status = await client.call_tool("nba_refresh_roster", {})
-            self.assertFalse(status.structured_content["refreshed"])
-            self.assertEqual(status.structured_content["source"], "bundled")
+            self.assertFalse(payload(status)["refreshed"])
+            self.assertEqual(payload(status)["source"], "bundled")
             result = await client.call_tool(
                 "nba_search_players", {"name": "LeBron James"}
             )
             self.assertFalse(result.is_error)
-            self.assertEqual(result.structured_content["result"][0]["id"], 2544)
+            self.assertEqual(records(result)[0]["id"], 2544)
