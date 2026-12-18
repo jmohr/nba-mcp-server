@@ -1,187 +1,127 @@
-[![MseeP.ai Security Assessment Badge](https://mseep.net/pr/obinopaul-nba-mcp-server-badge.png)](https://mseep.ai/app/obinopaul-nba-mcp-server)
-
 # NBA MCP Server
 
-A Python server implementing Model Context Protocol (MCP) for NBA statistics and live game data.
+A local, read-only [Model Context Protocol](https://modelcontextprotocol.io/) server for NBA statistics, historical games and live scores. It uses [nba_api](https://github.com/swar/nba_api) to query NBA.com. No API key or subscription is required. This is an unofficial project.
 
-## Overview
+## Run locally
 
-This server provides a set of tools for accessing NBA data through the NBA API. It serves as a bridge between applications and the NBA's data services, offering both live game information and historical statistics.
+Already have the Docker image? Skip the Python setup and go to [Cherry Studio with Docker](#cherry-studio-with-docker) or the [Docker alternative](#docker-alternative).
 
-## Features
+For a direct install, use Python 3.13 from the cloned repository:
 
-- Live game data (scoreboard, box scores, play-by-play)
-- Player information and career statistics
-- Team game logs and statistics
-- League standings
-- Game results and schedules
-
-## Tools
-
-### Live Game Data
-
-- **nba_live_scoreboard**
-  - Fetch today's NBA scoreboard (live or latest)
-  - Returns game IDs, start times, scores, and broadcast details
-
-- **nba_live_boxscore**
-  - Fetch real-time box score for a given NBA game ID
-  - Provides detailed player and team statistics
-
-- **nba_live_play_by_play**
-  - Retrieve live play-by-play actions for a specific game
-  - Includes scoring plays, fouls, timeouts, and substitutions
-
-### Player Information
-
-- **nba_common_player_info**
-  - Retrieve basic information about a player
-  - Includes biographical data, height, weight, team, position
-
-- **nba_player_career_stats**
-  - Obtain a player's career statistics
-  - Available in different formats (per game, totals, per 36 minutes)
-
-- **nba_list_active_players**
-  - Return a list of all currently active NBA players
-
-- **nba_player_game_logs**
-  - Obtain a player's game statistics within a specified date range
-
-### Team Data
-
-- **nba_team_game_logs_by_name**
-  - Fetch a team's game logs using the team name
-  - Avoids needing to know the team's numeric ID
-
-- **nba_fetch_game_results**
-  - Fetch game results for a given team ID and date range
-
-- **nba_team_standings**
-  - Fetch NBA team standings for a given season and season type
-
-- **nba_team_stats_by_name**
-  - Fetch team statistics using the team name
-  - Supports different aggregation methods (totals, per game, etc.)
-
-- **nba_all_teams_stats**
-  - Fetch statistics for all NBA teams across multiple seasons
-
-### Schedule Information
-
-- **nba_list_todays_games**
-  - Returns scoreboard data for any specific date
-
-## Usage
-
-The server is implemented using the MCP framework and can be run as a standalone service.
-
-```python
-# Start the server
-python nba_server.py
-# or
-mcp run nba_server.py
+```sh
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m unittest -v
 ```
 
-### Configuration
+The tests run offline. They exercise the NBA response parsers and start a real MCP subprocess for tool discovery and player search.
 
-- The server runs with a 30-second timeout for more reliable operation
-- Signal handlers are implemented for graceful shutdown (Ctrl+C)
+Your MCP client launches the server over **stdio**. There is no port to expose or background service to start. Running `.venv/bin/python nba_server.py` by hand will wait silently for MCP requests.
 
-### Usage with Claude Desktop
+### Client configuration
 
-#### Option 1: Using Docker (Recommended)
-
-1. Clone this repository
-```
-git clone https://github.com/obinopaul/nba-mcp-server.git
-cd nba-mcp-server
-```
-
-2. Install dependencies
-```
-pip install -r requirements.txt
-```
-
-3. Build the Docker image
-```
-docker build -t nba_mcp_server .
-```
-
-4. Run the Docker container
-```
-docker run -d -p 5000:5000 --name nba_mcp_server nba_mcp_server
-```
-
-5. Add this to your `claude_desktop_config.json`:
+For clients that use `mcpServers`, such as Claude Desktop, replace both paths below with absolute paths to your checkout and restart the client:
 
 ```json
 {
   "mcpServers": {
-    "nba_mcp_server": {
+    "nba": {
+      "command": "/absolute/path/to/nba-mcp-server/.venv/bin/python",
+      "args": ["/absolute/path/to/nba-mcp-server/nba_server.py"]
+    }
+  }
+}
+```
+
+For a TOML-based MCP configuration such as Codex, the equivalent entry is:
+
+```toml
+[mcp_servers.nba]
+command = "/absolute/path/to/nba-mcp-server/.venv/bin/python"
+args = ["/absolute/path/to/nba-mcp-server/nba_server.py"]
+```
+
+### Docker alternative
+
+Instead of installing Python locally, build the image with `docker build -t nba-mcp-server .`. Configure your client to launch a disposable container with stdin open, without a TTY:
+
+```json
+{
+  "mcpServers": {
+    "nba": {
       "command": "docker",
-      "args": [
-        "exec",
-        "-i",
-        "nba_mcp_server",
-        "python",
-        "nba_server.py"
-      ]
+      "args": ["run", "--rm", "-i", "nba-mcp-server"]
     }
   }
 }
 ```
 
-#### Option 2: Direct Python Execution
+### Cherry Studio with Docker
 
-1. Clone this repository
-```
-git clone https://github.com/obinopaul/nba-mcp-server.git
-cd nba-mcp-server
-```
+Start Docker Desktop and run `docker image ls nba-mcp-server` in a terminal. If the tag is `local-test`, use the JSON below as written. If it's `latest`, change the last argument to `nba-mcp-server:latest`. If there's no image, build one from the repository root with `docker build -t nba-mcp-server:local-test .`.
 
-2. Create a new environment
-```
-conda create --name your_env_name python=3.13
-conda activate your_env_name
-```
-
-3. Install dependencies
-```
-pip install -r requirements.txt
-```
-
-4. Run NBA mcp server on the terminal
-```
-mcp run nba_server.py
-```
-
-5. Add this to your `claude_desktop_config.json`, adjusting the Python path as needed:
+In Cherry Studio Desktop, open **Settings → MCP → MCP Servers → Add → Import from JSON**. Paste this configuration and confirm:
 
 ```json
 {
   "mcpServers": {
-    "nba_mcp_server": {
-      "command": "/path/to/your/python",
-      "args": [
-        "/path/to/nba_server.py"
-      ]
+    "nba": {
+      "command": "docker",
+      "args": ["run", "--rm", "-i", "--pull=never", "nba-mcp-server:local-test"]
     }
   }
 }
 ```
 
-After adding your chosen configuration, restart Claude Desktop to load the NBA server. You'll then be able to use all the NBA data tools in your conversations with Claude.
+Enable **nba** and check that its **Tools** tab lists 20 tools. Under **Work**, open your Agent's menu, choose **Edit → MCP**, and enable **nba** for that Agent. Send a new message: “Use `nba_search_players` to find LeBron James's player ID.” The expected ID is `2544`.
 
+Cherry Studio starts the container over stdio. No port, server URL or manually started container is needed. `--pull=never` uses only the local image; live scores and stats still need internet access. If Cherry Studio can't find Docker on macOS, replace `"docker"` with the absolute path printed by `command -v docker`, such as `"/usr/local/bin/docker"`.
 
-## Technical Details
+See [Cherry Studio's MCP guide](https://www.cherryai.com/docs/en/advanced-basic/extensions/mcp/) for more on enabling tools.
 
-The server is built on:
-- NBA API (nba_api) Python package
-- MCP for API interface
-- Pydantic for input validation
-- Pandas for data manipulation
+## Try it
+
+Ask your client: “Find Nikola Jokic, then compare his last 10 regular-season appearances in 2024-25 with his full-season averages.” For a live game, ask: “Which games are in progress? Show me the box score for the closest one.”
+
+Player and team IDs accept numbers or digit strings. **Game IDs must be 10-digit strings** to preserve leading zeros. Dates use `YYYY-MM-DD`. Seasons use `YYYY-YY` (e.g. `2024-25`) and default to the season reported by nba_api at startup. Season type defaults to `Regular Season`; pass `Playoffs` for postseason data.
+
+## Tool reference
+
+| Player tool | What it returns |
+| --- | --- |
+| `nba_search_players` | IDs for a literal full or partial `name`. Ignores case and accents. Optional `active_only` and `limit` (default 20). |
+| `nba_list_active_players` | Active players in the installed roster snapshot. |
+| `nba_common_player_info` | Bio, current team and draft data for a `player_id`. |
+| `nba_player_career_stats` | Season and career tables. Choose `PerGame`, `Totals` or `Per36` for `per_mode`. |
+| `nba_player_season_stats` | One season's line. Set `measure_type` to `Advanced` for ratings, usage and true shooting. |
+| `nba_player_shooting_splits` | Shooting by distance, court area and shot type. |
+| `nba_player_game_logs` | Player lines between two inclusive dates in `date_range`, newest first. |
+| `nba_player_recent_averages` | Last 5, 10 or 20 appearances (`last_n`) within the selected season and season type. |
+| `nba_player_head_to_head` | Paired game lines for `player_id` and `opponent_player_id` on opposing teams, not defensive assignments. |
+
+| Team and league tool | What it returns |
+| --- | --- |
+| `nba_team_game_logs_by_name` | Season results by `team_name`, e.g. `Lakers` or `LAL`. |
+| `nba_fetch_game_results` | Full team lines for `team_id` between the earliest and latest values in `dates`, inclusive. |
+| `nba_team_head_to_head` | Games against `opponent_name` from the perspective of `team_name`. |
+| `nba_team_standings` | Season records, conference seeds and division and league rankings. |
+| `nba_team_stats_by_name` | Year-by-year franchise stats in `PerGame` or `Totals` mode. |
+| `nba_all_teams_stats` | Standings for season start `years`, e.g. `["2023", "2024"]`. |
+| `nba_league_leaders` | Top players by `stat` (default `PTS`), with `per_mode`, `min_games` and `limit` filters. Uses dashboard ranks, not official minimum-qualification rules. |
+
+| Game tool | What it returns |
+| --- | --- |
+| `nba_live_scoreboard` | Today's or latest scoreboard, with game IDs. |
+| `nba_live_boxscore` | Live team and player stats for a `game_id`. |
+| `nba_live_play_by_play` | Chronological actions for a `game_id`. |
+| `nba_list_todays_games` | Schedule and scores for any `game_date`. Uses ScoreboardV3; read `GameHeader` and `LineScore` using `gameId`. |
+
+## Data and troubleshooting
+
+Player search and the active roster work offline, so roster changes depend on the installed nba_api version. Other tools contact NBA.com, which can throttle or time out. Each upstream request has a 30-second timeout. A player matchup uses two requests; multi-season standings use one per year. Retry later or narrow the query if needed.
+
+Recent averages count **player appearances**, not team games. Check `GP` for the actual sample size. Shooting percentages divide total makes by total attempts and are null when there were no attempts. Empty game lists mean no matches. Invalid inputs and upstream failures are reported as MCP tool errors rather than rows of statistics.
 
 ## License
 
-This MCP server is available under the MIT License.
+MIT
