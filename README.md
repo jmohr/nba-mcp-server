@@ -114,9 +114,44 @@ For example, call `nba_list_active_players` with `{"team_name":"DEN","detail":"c
 }
 ```
 
-When `has_more` is true, repeat the same request with `offset` set to `next_offset`. Don't advance by the requested `limit`: the character budget may fit fewer records. The last page has `next_offset: null`. Offsets are zero-based. Each call reads the current data, so live pages can shift as plays arrive. **Play-by-play now starts with the latest 20 plays, newest first.** An offset isn't a live update cursor.
+For ordinary pages, when `has_more` is true, repeat the same request with `offset` set to `next_offset`. Don't advance by the requested `limit`: the character budget may fit fewer records. Offsets are zero-based. Live pages can shift as plays arrive. For [play-by-play updates](#following-a-live-game), use `next_cursor` instead.
 
 For multi-table stats, the `table` field identifies each record's source. Use `full` for auxiliary tables such as career rankings, available seasons and date-specific broadcasters. Full box scores have separate game, team and player records. `total` counts records in the selected view, not necessarily games.
+
+### Following a live game
+
+Ask your assistant: “Show the last five scoring plays. Keep the cursor and, when I ask for an update, show only new scoring plays.” The server responds to requests; it doesn't poll in the background.
+
+Start with `nba_live_play_by_play` and a game ID from `nba_live_scoreboard`:
+
+```json
+{"game_id":"0022400408","scoring_only":true,"limit":5}
+```
+
+This returns a **snapshot**, newest first. `has_more` and `next_offset` refer to **older history**. You don't have to read it to start tracking the game. Every snapshot's `next_cursor` points to the end of the feed at the time of that snapshot.
+
+For the next call, replace the placeholder with the exact `next_cursor` from the last response:
+
+```json
+{"game_id":"0022400408","scoring_only":true,"cursor":"<next_cursor>"}
+```
+
+**Updates** return only matching events after the cursor, oldest first. If `has_more` is true, pass the new `next_cursor` again to catch up. Never combine an update with a nonzero offset. `new_events` counts the rows on this page; `total` counts all matches after the supplied cursor. Save the latest cursor even when `new_events` is zero: the feed may have advanced past nonmatching events. `latest` describes the game at the end of the feed, not necessarily the last event in this page.
+
+Keep the same game and filters between calls. You can change `limit` and `detail`. To change a filter, start a fresh snapshot.
+
+| Optional filter | Meaning |
+| --- | --- |
+| `period` | 1–4 for regulation, 5 for first overtime, 6 for second overtime, etc. |
+| `player_id` | Primary player or another participant listed by NBA.com in `personIdsFilter`. |
+| `team_id` | Team assigned to the event by NBA.com. |
+| `scoring_only` | Only made shots, including free throws. Defaults to `false`. |
+
+Cursors are stateless and work across server restarts. If earlier events are edited, inserted, removed or reordered, the server returns `resync_required: true` instead of silently skipping a correction. Start a new snapshot without the cursor and recheck relevant history. A malformed cursor or a different game/filter combination returns a tool error.
+
+If you only have an action number, pass `since_action_number` **instead of** `cursor`. This resumes after the exact event in feed order, not after every numerically smaller ID. The anchor must be unique. Use `0` to start at the beginning when there's no action numbered zero. `last_action_number` is the unfiltered position represented by the cursor. Prefer cursors to detect corrections.
+
+NBA.com still supplies the entire game on each cache miss. The server shares the unfiltered feed across queries for the same game for five seconds by default, then refreshes on the next request. The in-memory cache holds up to 32 games per server process. Failed requests are not cached or reported as an empty update.
 
 ### Server defaults
 
@@ -124,7 +159,9 @@ For multi-table stats, the `table` field identifies each record's source. Use `f
 | --- | --- | --- |
 | `NBA_MCP_DEFAULT_DETAIL` | `compact` | `compact`, `standard`, `full` |
 | `NBA_MCP_MAX_RESPONSE_CHARS` | `12000` | Positive integer. Counts the JSON text, including page metadata, in UTF-16 units. |
-| `NBA_MCP_DEFAULT_PAGE_SIZE` | `100` | 1 to 1000. Search and play-by-play default to 20; league leaders default to 10. Search and leaders cap `limit` at 100. |
+| `NBA_MCP_DEFAULT_PAGE_SIZE` | `100` | 1 to 1000. Search defaults to 20 and league leaders to 10; both cap `limit` at 100. Play-by-play has its own setting. |
+| `NBA_MCP_PBP_DEFAULT_LIMIT` | `20` | 1 to 1000. Maximum plays per snapshot or update unless overridden by `limit`. |
+| `NBA_MCP_LIVE_CACHE_SECONDS` | `5` | Nonnegative integer. Seconds to reuse a play-by-play feed. Set to `0` to disable caching. |
 | `NBA_MCP_RESPONSE_FORMAT` | `text` | `text` or `structured`. The latter also sends the same object in `structuredContent` for clients that require it. It does not restore the old schemas. |
 
 The budget applies to the combined payload, including both copies and the separating newline in structured mode. It excludes JSON-RPC framing. Pages end at whole records. If even one record plus its metadata cannot fit, the tool reports an error instead of cutting the JSON or returning an unusable continuation. Try `compact` or increase the budget.
@@ -191,7 +228,7 @@ Player and team IDs accept numbers or digit strings. **Game IDs must be 10-digit
 | --- | --- |
 | `nba_live_scoreboard` | Today's or latest scoreboard, with game IDs. |
 | `nba_live_boxscore` | Live team and player stats for a `game_id`. |
-| `nba_live_play_by_play` | Latest actions for a `game_id`, newest first. |
+| `nba_live_play_by_play` | Latest plays, older history, or chronological updates by cursor. Supports period, player, team and scoring filters. |
 | `nba_list_todays_games` | Schedule and scores for any `game_date`. Uses ScoreboardV3; read `GameHeader` and `LineScore` using `gameId`. |
 
 ## Data and troubleshooting

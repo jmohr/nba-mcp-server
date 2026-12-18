@@ -1,6 +1,7 @@
 """One JSON representation by default; never cut a record or JSON string in half."""
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -46,11 +47,14 @@ def page(
     compact: str = "",
     extra: str = "",
     metadata: Row | None = None,
+    page_metadata: Callable[[int], Row] | None = None,
 ) -> CallToolResult:
     """Project a stable table, then fit the largest complete page including metadata.
 
     Compact and standard use a shared header. Full retains each original object,
     including nested data, absent keys and any new fields returned by NBA.com.
+    Compute count-dependent continuation data inside each budget trial so the
+    cursor always matches the records actually delivered.
     """
     total = len(records)
     if offset > total:
@@ -78,6 +82,7 @@ def page(
                 "returned": count,
                 "has_more": more,
                 "next_offset": offset + count if more else None,
+                **(page_metadata(count) if page_metadata else {}),
             }
         )
 
