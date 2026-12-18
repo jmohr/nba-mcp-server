@@ -9,11 +9,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from nba_api.live.nba import endpoints as live
 from nba_api.stats import endpoints as stats
 from nba_api.stats.library.parameters import Season
-from nba_api.stats.static import players, teams
+from nba_api.stats.static import teams
 from pydantic import AfterValidator, Field
 from requests.exceptions import RequestException, Timeout
 
+from roster import default_cache, normalize
+
 mcp = MCPServer("nba_mcp_server")
+rosters = default_cache()
 TIMEOUT = 30
 
 
@@ -137,16 +140,15 @@ def nba_search_players(
     active_only: bool = False,
     limit: Annotated[int, Field(ge=1, le=100)] = 20,
 ) -> list[Row]:
-    """Find player IDs by literal partial or full name, ignoring case and accents, offline."""
+    """Find current and historical players by literal name, ignoring case and accents."""
     query = name.strip()
     if not query:
         raise ToolError("Provide a player name.")
-    matches = players.find_players_by_full_name(re.escape(query))
-    if active_only:
-        matches = [player for player in matches if player["is_active"]]
+    matches = rosters.lookup(query, active_only=active_only)
+    exact = normalize(query)
     matches.sort(
         key=lambda p: (
-            p["full_name"].casefold() != query.casefold(),
+            normalize(p["full_name"]) != exact,
             not p["is_active"],
         )
     )
@@ -154,9 +156,21 @@ def nba_search_players(
 
 
 @mcp.tool()
-def nba_list_active_players() -> list[Row]:
-    """List players marked active in the installed nba_api roster snapshot."""
-    return players.get_active_players()
+def nba_list_active_players(team_name: str | None = None) -> list[Row]:
+    """List rostered players, optionally by team. Check roster_source and roster_as_of for freshness."""
+    team = _team_id(team_name) if team_name is not None else None
+    rows = rosters.lookup()
+    if team is None:
+        return rows
+    if not any(row.get("team_id") for row in rows):
+        raise ToolError("Team assignments unavailable. Refresh the roster when online.")
+    return [row for row in rows if row.get("team_id") == team]
+
+
+@mcp.tool()
+def nba_refresh_roster() -> Row:
+    """Refresh the NBA roster now. If refreshed is false, the prior data is still in use."""
+    return rosters.refresh()
 
 
 @mcp.tool()

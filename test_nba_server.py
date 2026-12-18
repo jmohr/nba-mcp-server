@@ -3,8 +3,10 @@
 import json
 import sys
 import unittest
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mcp import Client, StdioServerParameters
@@ -13,6 +15,7 @@ from nba_api.stats.library.http import NBAStatsHTTP, NBAStatsResponse
 from requests.exceptions import Timeout
 
 import nba_server as nba
+from roster import RosterCache
 
 
 def response(payload):
@@ -234,7 +237,146 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
         self.request.assert_not_called()
 
 
+class RosterTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.cache = RosterCache(self.directory)
+        self.enterContext(patch.object(nba, "rosters", self.cache))
+        self.clock = self.enterContext(patch("roster._now"))
+        self.clock.return_value = datetime(2026, 12, 18, tzinfo=UTC)
+        self.request = self.enterContext(patch.object(NBAStatsHTTP, "send_api_request"))
+        self.rookie = {
+            "PERSON_ID": 9999999,
+            "DISPLAY_FIRST_LAST": "Test Róokie",
+            "DISPLAY_LAST_COMMA_FIRST": "Róokie, Test",
+            "ROSTERSTATUS": "1",
+            "TEAM_ID": 1610612747,
+            "TEAM_ABBREVIATION": "LAL",
+        }
+        self.waived = {
+            "PERSON_ID": 2544,
+            "DISPLAY_FIRST_LAST": "LeBron James",
+            "DISPLAY_LAST_COMMA_FIRST": "James, LeBron",
+            "ROSTERSTATUS": "0",
+            "TEAM_ID": 0,
+            "TEAM_ABBREVIATION": "",
+        }
+        self.request.return_value = table(
+            "CommonAllPlayers", [self.rookie, self.waived]
+        )
+
+    def test_current_status_overrides_bundled_roster_and_preserves_history(self):
+        result = nba.nba_search_players("test rookie", active_only=True)
+        self.assertEqual([r["id"] for r in result], [9999999])
+        self.assertEqual(result[0]["last_name"], "Róokie")
+        self.assertEqual(result[0]["roster_source"], "nba.com")
+        self.assertEqual(
+            nba.nba_list_active_players("Lakers")[0]["team_abbreviation"], "LAL"
+        )
+        self.assertEqual(nba.nba_search_players("LeBron James", active_only=True), [])
+        self.assertEqual(nba.nba_search_players("Jokic", active_only=True), [])
+        james = nba.nba_search_players("LeBron James")
+        self.assertEqual(len(james), 1)
+        self.assertFalse(james[0]["is_active"])
+        self.assertTrue(nba.nba_search_players("Michael Jordan"))
+        self.request.assert_called_once()
+        params = self.request.call_args.kwargs["parameters"]
+        self.assertEqual(params["IsOnlyCurrentSeason"], 1)
+        self.assertEqual(params["Season"], nba.Season.default)
+
+    def test_six_hour_cache_survives_restart_and_refreshes_on_demand(self):
+        nba.nba_list_active_players()
+        self.clock.return_value += timedelta(hours=5, minutes=59)
+        restarted = RosterCache(self.directory)
+        self.assertEqual(restarted.lookup()[0]["roster_source"], "cache")
+        self.request.assert_called_once()
+        self.clock.return_value += timedelta(minutes=1)
+        self.assertEqual(restarted.lookup()[0]["roster_source"], "nba.com")
+        self.assertEqual(self.request.call_count, 2)
+
+    def test_force_refresh_updates_team_before_expiry(self):
+        nba.nba_list_active_players()
+        traded = dict(self.rookie, TEAM_ID=1610612744, TEAM_ABBREVIATION="GSW")
+        self.request.return_value = table("CommonAllPlayers", [traded])
+        status = nba.nba_refresh_roster()
+        self.assertTrue(status["refreshed"])
+        self.assertTrue(status["persisted"])
+        self.assertEqual(status["active_count"], 1)
+        self.assertEqual(nba.nba_list_active_players("LAL"), [])
+        self.assertEqual(
+            nba.nba_list_active_players("GSW")[0]["id"], traded["PERSON_ID"]
+        )
+        self.assertEqual(self.request.call_count, 2)
+
+    def test_stale_snapshot_not_replaced_on_timeout_or_bad_response(self):
+        nba.nba_list_active_players()
+        original = self.cache.path.read_bytes()
+        self.clock.return_value += timedelta(days=1)
+        self.request.side_effect = Timeout()
+        with self.assertLogs("roster", level="WARNING"):
+            rows = nba.nba_list_active_players()
+        self.assertEqual(rows[0]["roster_source"], "stale_cache")
+        self.assertEqual(rows[0]["id"], 9999999)
+        nba.nba_list_active_players()
+        self.assertEqual(self.request.call_count, 2)
+        self.request.side_effect = None
+        for bad in ([], [self.waived], [self.rookie, self.rookie], [{"PERSON_ID": 1}]):
+            self.request.return_value = table("CommonAllPlayers", bad)
+            with self.subTest(bad=bad), self.assertLogs("roster", level="WARNING"):
+                result = nba.nba_refresh_roster()
+                self.assertFalse(result["refreshed"])
+                self.assertEqual(result["source"], "stale_cache")
+                self.assertEqual(self.cache.path.read_bytes(), original)
+        self.request.return_value = table("CommonAllPlayers", [self.rookie])
+        self.assertTrue(nba.nba_refresh_roster()["refreshed"])
+
+    def test_corrupt_file_and_timeout_fall_back_then_retry(self):
+        self.cache.path.write_text("{")
+        self.request.side_effect = Timeout()
+        with self.assertLogs("roster", level="WARNING"):
+            result = nba.nba_search_players("Jokic")
+        self.assertEqual(result[0]["roster_source"], "bundled")
+        self.assertEqual(result[0]["id"], 203999)
+        with self.assertRaises(ToolError):
+            nba.nba_list_active_players("LAL")
+        self.request.assert_called_once()
+        self.request.side_effect = None
+        self.clock.return_value += timedelta(minutes=5)
+        self.assertEqual(nba.nba_list_active_players()[0]["id"], 9999999)
+
+    def test_offline_restart_uses_even_an_expired_snapshot(self):
+        nba.nba_refresh_roster()
+        self.clock.return_value += timedelta(days=2)
+        offline = RosterCache(self.directory, offline=True)
+        self.assertEqual(offline.lookup()[0]["id"], 9999999)
+        self.assertEqual(offline.refresh()["source"], "stale_cache")
+        self.request.assert_called_once()
+
+    def test_read_only_cache_still_serves_from_memory(self):
+        with (
+            patch.object(self.cache, "_save", side_effect=PermissionError()),
+            self.assertLogs("roster"),
+        ):
+            status = nba.nba_refresh_roster()
+        self.assertTrue(status["refreshed"])
+        self.assertFalse(status["persisted"])
+        self.assertEqual(nba.nba_list_active_players()[0]["id"], 9999999)
+        self.request.assert_called_once()
+
+    def test_concurrent_first_lookups_share_one_request(self):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(self.cache.lookup, ["test"] * 4))
+        self.assertTrue(all(rows[0]["id"] == 9999999 for rows in results))
+        self.request.assert_called_once()
+
+
 class SearchAndProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.cache = self.enterContext(TemporaryDirectory())
+        self.enterContext(
+            patch.object(nba, "rosters", RosterCache(Path(self.cache), offline=True))
+        )
+
     def test_literal_accent_insensitive_and_active_search(self):
         self.assertEqual(nba.nba_search_players("Jokic")[0]["id"], 203999)
         self.assertEqual(nba.nba_search_players(".*"), [])
@@ -245,14 +387,23 @@ class SearchAndProtocolTests(unittest.IsolatedAsyncioTestCase):
         server = StdioServerParameters(
             command=sys.executable,
             args=[str(Path(__file__).with_name("nba_server.py"))],
+            env={"NBA_MCP_CACHE_DIR": self.cache, "NBA_MCP_ROSTER_OFFLINE": "1"},
         )
         async with Client(server) as client:
             tools = (await client.list_tools()).tools
             names = {tool.name for tool in tools}
             self.assertTrue(
-                {"nba_search_players", "nba_player_game_logs", "nba_live_scoreboard"}
+                {
+                    "nba_search_players",
+                    "nba_player_game_logs",
+                    "nba_live_scoreboard",
+                    "nba_refresh_roster",
+                }
                 <= names
             )
+            status = await client.call_tool("nba_refresh_roster", {})
+            self.assertFalse(status.structured_content["refreshed"])
+            self.assertEqual(status.structured_content["source"], "bundled")
             result = await client.call_tool(
                 "nba_search_players", {"name": "LeBron James"}
             )

@@ -50,7 +50,7 @@ Instead of installing Python locally, build the image with `docker build -t nba-
   "mcpServers": {
     "nba": {
       "command": "docker",
-      "args": ["run", "--rm", "-i", "nba-mcp-server"]
+      "args": ["run", "--rm", "-i", "-v", "nba-mcp-roster:/cache", "nba-mcp-server"]
     }
   }
 }
@@ -58,7 +58,13 @@ Instead of installing Python locally, build the image with `docker build -t nba-
 
 ### Cherry Studio with Docker
 
-Start Docker Desktop and run `docker image ls nba-mcp-server` in a terminal. If the tag is `local-test`, use the JSON below as written. If it's `latest`, change the last argument to `nba-mcp-server:latest`. If there's no image, build one from the repository root with `docker build -t nba-mcp-server:local-test .`.
+Start Docker Desktop. For a new install or an upgrade from the 20-tool version, build the image from the repository root:
+
+```sh
+docker build -t nba-mcp-server:local-test .
+```
+
+If you already built this version as `latest`, change the last argument below to `nba-mcp-server:latest`. For an existing Cherry Studio setup, edit the server's arguments instead of importing a second copy, then disable and re-enable it.
 
 In Cherry Studio Desktop, open **Settings → MCP → MCP Servers → Add → Import from JSON**. Paste this configuration and confirm:
 
@@ -67,17 +73,34 @@ In Cherry Studio Desktop, open **Settings → MCP → MCP Servers → Add → Im
   "mcpServers": {
     "nba": {
       "command": "docker",
-      "args": ["run", "--rm", "-i", "--pull=never", "nba-mcp-server:local-test"]
+      "args": ["run", "--rm", "-i", "--pull=never", "-v", "nba-mcp-roster:/cache", "nba-mcp-server:local-test"]
     }
   }
 }
 ```
 
-Enable **nba** and check that its **Tools** tab lists 20 tools. Under **Work**, open your Agent's menu, choose **Edit → MCP**, and enable **nba** for that Agent. Send a new message: “Use `nba_search_players` to find LeBron James's player ID.” The expected ID is `2544`.
+Enable **nba** and check that its **Tools** tab lists 21 tools. Under **Work**, open your Agent's menu, choose **Edit → MCP**, and enable **nba** for that Agent. Send a new message: “Use `nba_search_players` to find LeBron James's player ID.” The expected ID is `2544`.
 
 Cherry Studio starts the container over stdio. No port, server URL or manually started container is needed. `--pull=never` uses only the local image; live scores and stats still need internet access. If Cherry Studio can't find Docker on macOS, replace `"docker"` with the absolute path printed by `command -v docker`, such as `"/usr/local/bin/docker"`.
 
 See [Cherry Studio's MCP guide](https://www.cherryai.com/docs/en/advanced-basic/extensions/mcp/) for more on enabling tools.
+
+## Roster sync and offline access
+
+The first player search or roster lookup fetches the current season from NBA.com's `CommonAllPlayers` endpoint. Both tools reuse the snapshot for six hours. The next lookup after expiry triggers a refresh, not a background job. A roster change doesn't require a new package or image.
+
+Ask “Use `nba_refresh_roster`, then list the players on the Nuggets” to force an update. Check `refreshed`, `active_count`, `fetched_at` (UTC) and `persisted` in the refresh result. A successful fetch still works in memory if the cache directory isn't writable.
+
+Search and roster rows include `roster_source` and `roster_as_of`. If NBA.com times out or returns invalid data, the server keeps the last valid snapshot and waits five minutes before retrying automatically. Manual refresh bypasses this delay.
+
+| Source | What it means |
+| --- | --- |
+| `nba.com` | The lookup just fetched a new roster. |
+| `cache` | A recent snapshot was reused. |
+| `stale_cache` | The saved roster is expired or from a previous season. Team assignments may be outdated. |
+| `bundled` | No usable snapshot. The installed nba_api directory supplies player IDs and active flags, but not team assignments or a fetch timestamp. |
+
+The Docker examples mount the named volume `nba-mcp-roster` at `/cache` so `roster.json` survives `--rm` and image rebuilds. For direct Python installs the file is `~/.cache/nba-mcp-server/roster.json`; set `NBA_MCP_CACHE_DIR` to change the directory. Set `NBA_MCP_ROSTER_OFFLINE=1` to skip all roster requests, including manual refresh (in Docker, insert `"-e", "NBA_MCP_ROSTER_OFFLINE=1"` before the image name). Other NBA.com tools still require a connection.
 
 ## Try it
 
@@ -90,7 +113,8 @@ Player and team IDs accept numbers or digit strings. **Game IDs must be 10-digit
 | Player tool | What it returns |
 | --- | --- |
 | `nba_search_players` | IDs for a literal full or partial `name`. Ignores case and accents. Optional `active_only` and `limit` (default 20). |
-| `nba_list_active_players` | Active players in the installed roster snapshot. |
+| `nba_list_active_players` | Rostered players, optionally filtered by `team_name` (e.g. `DEN`). Roster status does not indicate availability for a particular game. |
+| `nba_refresh_roster` | Force a roster update and report its source, timestamp, active count and cache status. |
 | `nba_common_player_info` | Bio, current team and draft data for a `player_id`. |
 | `nba_player_career_stats` | Season and career tables. Choose `PerGame`, `Totals` or `Per36` for `per_mode`. |
 | `nba_player_season_stats` | One season's line. Set `measure_type` to `Advanced` for ratings, usage and true shooting. |
@@ -118,9 +142,9 @@ Player and team IDs accept numbers or digit strings. **Game IDs must be 10-digit
 
 ## Data and troubleshooting
 
-Player search and the active roster work offline, so roster changes depend on the installed nba_api version. Other tools contact NBA.com, which can throttle or time out. Each upstream request has a 30-second timeout. A player matchup uses two requests; multi-season standings use one per year. Retry later or narrow the query if needed.
+Player search combines current-season records with the historical nba_api directory. Current status and team assignments take precedence over the bundled data. Roster sync uses a 10-second request timeout; other NBA.com requests use 30 seconds. A player matchup uses two requests; multi-season standings use one per year. Retry later or narrow the query if needed.
 
-Recent averages count **player appearances**, not team games. Check `GP` for the actual sample size. Shooting percentages divide total makes by total attempts and are null when there were no attempts. Empty game lists mean no matches. Invalid inputs and upstream failures are reported as MCP tool errors rather than rows of statistics.
+Recent averages count **player appearances**, not team games. Check `GP` for the actual sample size. Shooting percentages divide total makes by total attempts and are null when there were no attempts. Empty game lists mean no matches. Outside of the roster fallback, invalid inputs and upstream failures are reported as MCP tool errors rather than rows of statistics.
 
 ## License
 
