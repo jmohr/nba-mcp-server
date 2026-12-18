@@ -1,6 +1,4 @@
-nba_api
-langchain
-langgraph
-mcp[cli]
-pandas
-pydantic
+mcp==2.3.0
+nba_api==1.12.0
+pydantic==2.14.4
+requests==2.34.2
