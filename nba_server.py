@@ -24,12 +24,13 @@ mcp = MCPServer(
     instructions=(
         "Read compact/standard rows in columns order. Use full for all fields, "
         "not all pages. When has_more is true and more rows are needed, repeat "
-        "the same query with offset=next_offset. For play-by-play updates use "
-        "cursor=next_cursor instead, keeping the same game and filters."
+        "the same query with offset=next_offset. For play-by-play history also "
+        "pass snapshot_id. For live updates use cursor=next_cursor instead, "
+        "keeping the same game and filters."
     ),
 )
 rosters = default_cache()
-play_feeds = FeedCache(settings.live_cache_seconds)
+play_feeds = FeedCache(settings.live_cache_seconds, settings.pbp_snapshot_seconds)
 TIMEOUT = 30
 
 
@@ -228,11 +229,14 @@ def nba_live_play_by_play(
     player_id: NBAId | None = None,
     team_id: NBAId | None = None,
     scoring_only: bool = False,
+    snapshot_id: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
 ) -> CallToolResult:
-    """Snapshot: newest plays first, next_offset for older history only.
-    For live updates pass next_cursor as cursor with the same game and filters.
-    Updates are oldest first; while has_more, continue with next_cursor, not offset.
-    Omit cursor to resync. Alternatively resume after an exact since_action_number.
+    """Newest first. For older pages pass snapshot_id and offset=next_offset.
+    For live updates use only cursor=next_cursor with the same game and filters.
+    Updates follow feed order; while has_more, continue with next_cursor.
+    history_changed flags revisions, not a restart. If resync_required, start
+    fresh without cursor, snapshot_id or offset. Alternatively resume after
+    an exact since_action_number.
     """
     return read_plays(
         game_id,
@@ -243,6 +247,7 @@ def nba_live_play_by_play(
         offset=offset,
         cursor=cursor,
         since_action_number=since_action_number,
+        snapshot_id=snapshot_id,
         filters=Filters(
             period=period,
             player_id=int(player_id) if player_id is not None else None,
@@ -324,7 +329,7 @@ def nba_list_active_players(
     limit: Limit = settings.default_page_size,
     offset: Offset = 0,
 ) -> CallToolResult:
-    """List rostered players, optionally by team. Follow next_offset for more players."""
+    """List rostered players by surname, optionally by team. Follow next_offset for more."""
     team = _team_id(team_name) if team_name is not None else None
     rows = rosters.lookup()
     if team is not None:
@@ -333,6 +338,9 @@ def nba_list_active_players(
                 "Team assignments unavailable. Refresh the roster when online."
             )
         rows = [row for row in rows if row.get("team_id") == team]
+    rows.sort(
+        key=lambda p: (normalize(p["last_name"]), normalize(p["first_name"]), p["id"])
+    )
     return _roster_page(rows, detail, limit, offset, search=False)
 
 
