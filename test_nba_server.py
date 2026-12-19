@@ -285,6 +285,34 @@ class RosterTests(unittest.TestCase):
             "CommonAllPlayers", [self.rookie, self.waived]
         )
 
+    def test_active_players_normalize_names_and_break_ties_by_id(self):
+        names = [
+            (7, "Ivica", "Zubac"),
+            (4, "Zoe", "Alvarez"),
+            (6, "Álex", "Álvarez"),
+            (5, "Álex", "Álvarez"),
+            (3, "Sergio", "de Larrea"),
+            (2, "Tristan", "da Silva"),
+            (1, "Ryan", "Conwell"),
+        ]
+        players = [
+            {
+                **self.rookie,
+                "PERSON_ID": player_id,
+                "DISPLAY_FIRST_LAST": f"{first} {last}",
+                "DISPLAY_LAST_COMMA_FIRST": f"{last}, {first}",
+            }
+            for player_id, first, last in names
+        ]
+        self.request.return_value = table("CommonAllPlayers", players)
+        first = nba.nba_list_active_players("LAL", limit=1)
+        rest = nba.nba_list_active_players(
+            "LAL", offset=payload(first)["next_offset"], detail="standard"
+        )
+        rows = records(first) + records(rest)
+        self.assertEqual([r["id"] for r in rows], [5, 6, 4, 1, 2, 3, 7])
+        self.assertEqual(rows[0]["full_name"], "Álex Álvarez")
+
     def test_current_status_overrides_bundled_roster_and_preserves_history(self):
         page = nba.nba_search_players(
             "test rookie", active_only=True, detail="standard"

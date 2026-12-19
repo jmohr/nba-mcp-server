@@ -204,12 +204,14 @@ class MCPResponseTests(unittest.IsolatedAsyncioTestCase):
         players = [
             {
                 "id": i,
-                "full_name": f"Name {i}",
+                "full_name": f"Name {i:03}",
+                "first_name": "Name",
+                "last_name": f"{i:03}",
                 "team_abbreviation": "DEN",
                 "roster_as_of": "2026-12-18T00:00:00Z",
                 "roster_source": "cache",
             }
-            for i in range(526)
+            for i in reversed(range(526))
         ]
         with patch.object(nba.rosters, "lookup", return_value=players):
             result = await nba.mcp.call_tool("nba_list_active_players", {})
@@ -220,7 +222,14 @@ class MCPResponseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["returned"], 100)
             self.assertEqual(data["next_offset"], 100)
             self.assertTrue(data["has_more"])
-            self.assertEqual(data["rows"][0], [0, "Name 0", "DEN"])
+            self.assertEqual(data["rows"][0], [0, "Name 000", "DEN"])
+            self.assertEqual(data["rows"][-1][0], 99)
+            page_two = await nba.mcp.call_tool(
+                "nba_list_active_players",
+                {"offset": data["next_offset"], "detail": "standard", "limit": 3},
+            )
+            rows = json.loads(page_two.content[0].text)["rows"]
+            self.assertEqual([row[0] for row in rows], [100, 101, 102])
             self.assertIn("roster_as_of", players[0])
 
     async def test_live_plays_are_whole_records_and_full_detail_pages(self):

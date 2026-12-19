@@ -18,6 +18,7 @@ class ResponseSettings(BaseModel):
     default_page_size: Limit = 100
     pbp_default_limit: Limit = 20
     live_cache_seconds: int = Field(default=5, ge=0)
+    pbp_snapshot_seconds: int = Field(default=120, gt=0)
     response_format: Literal["text", "structured"] = "text"
 
     @classmethod

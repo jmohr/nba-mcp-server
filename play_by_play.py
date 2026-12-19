@@ -1,7 +1,8 @@
-"""Snapshot browsing and stateless, correction-aware NBA live updates."""
+"""Frozen history pages and stateless, action-anchored NBA live updates."""
 
 import json
 import re
+import secrets
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -15,7 +16,53 @@ from mcp.types import CallToolResult
 from config import Detail
 from responses import Row, page, single
 
-_CURSOR = re.compile(r"pb1\.([0-9a-f]{16})\.(0|[1-9][0-9]{0,8})\.([0-9a-f]{24})")
+_LEGACY = re.compile(r"pb1\.([0-9a-f]{16})\.(0|[1-9][0-9]{0,8})\.([0-9a-f]{24})")
+_CURSOR = re.compile(
+    r"pb2\.([0-9a-f]{16})\.(start|0|[1-9][0-9]{0,11})\.([0-9a-f]{24})\.([0-9a-f]{12})"
+)
+
+
+def _encode_cursor(scope: str, anchor: int | None, fingerprint: str) -> str:
+    # Distinguish an empty feed from a real action 0. The checksum detects
+    # transcription mistakes independently of legitimate feed revisions.
+    position = "start" if anchor is None else str(anchor)
+    body = f"pb2.{scope}.{position}.{fingerprint}"
+    return f"{body}.{sha256(body.encode()).hexdigest()[:12]}"
+
+
+@dataclass(frozen=True)
+class _Cursor:
+    anchor: int | None
+    fingerprint: str
+    legacy_offset: int | None = None
+
+    @classmethod
+    def parse(cls, token: str, scope: str):
+        match = _CURSOR.fullmatch(token) or _LEGACY.fullmatch(token)
+        if not match:
+            raise ToolError("Invalid cursor. Use next_cursor from a previous response.")
+        if match[1] != scope:
+            raise ToolError(
+                "Cursor game or filters changed. Request a fresh snapshot without a cursor."
+            )
+        if match.re is _LEGACY:
+            return cls(None, match[3], legacy_offset=int(match[2]))
+        anchor = None if match[2] == "start" else int(match[2])
+        if token != _encode_cursor(scope, anchor, match[3]):
+            raise ToolError("Invalid cursor checksum. Copy next_cursor exactly.")
+        return cls(anchor, match[3])
+
+
+def _resync(game_id: str, code: str, reason: str) -> CallToolResult:
+    return single(
+        {
+            "gameId": game_id,
+            "resync_required": True,
+            "reason_code": code,
+            "reason": f"{reason} Start over without cursor, snapshot_id or offset.",
+            "next_cursor": None,
+        }
+    )
 
 
 @dataclass(frozen=True)
@@ -70,19 +117,12 @@ class Feed:
             )
             self.prefixes.append(digest.hexdigest()[:24])
 
-    def after(self, action_number: int) -> int:
-        matches = [
+    def positions_after(self, action_number: int) -> list[int]:
+        return [
             i + 1
             for i, a in enumerate(self.actions)
             if int(a["actionNumber"]) == action_number
         ]
-        if not matches and action_number == 0:
-            return 0
-        if len(matches) != 1:
-            raise ToolError(
-                "Action number missing or ambiguous. Request a fresh snapshot without since_action_number."
-            )
-        return matches[0]
 
 
 @dataclass
@@ -95,10 +135,40 @@ class _Slot:
 class FeedCache:
     """Bounded, process-local snapshots. Only calls for the same game wait on I/O."""
 
-    def __init__(self, seconds: int):
+    def __init__(self, seconds: int, snapshot_seconds: int = 120):
         self.seconds = seconds
+        self.snapshot_seconds = snapshot_seconds
         self._slots: OrderedDict[str, _Slot] = OrderedDict()
+        self._snapshots: OrderedDict[str, tuple[float, str, Feed]] = OrderedDict()
         self._lock = Lock()
+
+    def pin(self, snapshot_id: str, scope: str, feed: Feed) -> None:
+        # Refreshes replace, never mutate, a Feed. Keep a reference, not a copy.
+        with self._lock:
+            now = monotonic()
+            while self._snapshots:
+                expires, _, _ = next(iter(self._snapshots.values()))
+                if expires > now and len(self._snapshots) < 32:
+                    break
+                self._snapshots.popitem(last=False)
+            self._snapshots[snapshot_id] = (now + self.snapshot_seconds, scope, feed)
+
+    def pinned(self, snapshot_id: str, scope: str) -> Feed | None:
+        if not re.fullmatch(r"s1\.[0-9a-f]{24}", snapshot_id):
+            raise ToolError("Invalid snapshot_id. Copy snapshot_id from a snapshot.")
+        with self._lock:
+            item = self._snapshots.get(snapshot_id)
+            if item is None:
+                return None
+            expires, saved_scope, feed = item
+            if monotonic() >= expires:
+                del self._snapshots[snapshot_id]
+                return None
+            if saved_scope != scope:
+                raise ToolError(
+                    "Snapshot game or filters changed. Start a new snapshot."
+                )
+            return feed
 
     def get(self, game_id: str, fetch: Callable[[], Row]) -> Feed:
         if not self.seconds:
@@ -130,41 +200,50 @@ def read_plays(
     cursor: str | None,
     since_action_number: int | None,
     filters: Filters,
+    snapshot_id: str | None = None,
 ) -> CallToolResult:
     updates = cursor is not None or since_action_number is not None
     if cursor is not None and since_action_number is not None:
         raise ToolError("Use cursor or since_action_number, not both.")
     if updates and offset:
         raise ToolError("Offset is for browsing history only. Omit it for updates.")
+    if updates and snapshot_id is not None:
+        raise ToolError("Omit snapshot_id for live updates.")
 
     scope = filters.scope(game_id)
-    start = 0
-    fingerprint = None
-    if cursor is not None:
-        match = _CURSOR.fullmatch(cursor)
-        if not match:
-            raise ToolError("Invalid cursor. Use next_cursor from a previous response.")
-        if match[1] != scope:
-            raise ToolError(
-                "Cursor game or filters changed. Request a fresh snapshot without a cursor."
+    parsed = _Cursor.parse(cursor, scope) if cursor is not None else None
+    if snapshot_id is not None:
+        feed = cache.pinned(snapshot_id, scope)
+        if feed is None:
+            return _resync(
+                game_id, "snapshot_expired", "Snapshot expired or no longer available."
             )
-        start = int(match[2])
-        fingerprint = match[3]
+    else:
+        feed = cache.get(game_id, fetch)
 
-    feed = cache.get(game_id, fetch)
     actions = feed.actions
-    if fingerprint is not None:
-        if start > len(actions) or feed.prefixes[start] != fingerprint:
-            return single(
-                {
-                    "gameId": game_id,
-                    "resync_required": True,
-                    "reason": "Earlier plays changed or cursor is stale. Request a fresh snapshot without a cursor.",
-                    "next_cursor": None,
-                }
+    start = 0
+    anchor = parsed.anchor if parsed else since_action_number
+    if parsed and parsed.legacy_offset is not None:
+        # pb1 has no action ID. Upgrade only if the old prefix still matches.
+        start = parsed.legacy_offset
+        if start > len(actions) or feed.prefixes[start] != parsed.fingerprint:
+            return _resync(
+                game_id, "legacy_history_changed", "Legacy cursor history changed."
             )
-    elif since_action_number is not None:
-        start = feed.after(since_action_number)
+    elif anchor is not None:
+        positions = feed.positions_after(anchor)
+        if since_action_number == 0 and not positions:
+            positions = [0]
+        if parsed is None and len(positions) != 1:
+            raise ToolError(
+                "Action number missing or ambiguous. Request a fresh snapshot without since_action_number."
+            )
+        if not positions:
+            return _resync(game_id, "anchor_missing", "Cursor action is missing.")
+        if len(positions) > 1:
+            return _resync(game_id, "anchor_ambiguous", "Cursor action is ambiguous.")
+        start = positions[0]
 
     indices = [i for i in range(start, len(actions)) if filters.matches(actions[i])]
     if not updates:
@@ -176,11 +255,10 @@ def read_plays(
         end = (
             indices[count - 1] + 1 if updates and count < len(indices) else len(actions)
         )
+        last = int(actions[end - 1]["actionNumber"]) if end else None
         result = {
-            "next_cursor": f"pb1.{scope}.{end}.{feed.prefixes[end]}",
-            "last_action_number": int(actions[end - 1]["actionNumber"])
-            if end
-            else None,
+            "next_cursor": _encode_cursor(scope, last, feed.prefixes[end]),
+            "last_action_number": last,
         }
         if updates:
             result.update(new_events=count, next_offset=None)
@@ -188,13 +266,19 @@ def read_plays(
 
     metadata = dict(feed.metadata) if detail == "full" else {}
     metadata.update(gameId=game_id, mode="updates" if updates else "snapshot")
+    if updates:
+        metadata["resync_required"] = False
+        if parsed is not None:
+            metadata["history_changed"] = feed.prefixes[start] != parsed.fingerprint
+    else:
+        metadata["snapshot_id"] = snapshot_id or f"s1.{secrets.token_hex(12)}"
     if actions:
         metadata["latest"] = {
             k: actions[-1][k]
             for k in ("period", "clock", "scoreHome", "scoreAway")
             if k in actions[-1]
         }
-    return page(
+    result = page(
         [actions[i] for i in indices],
         detail,
         limit,
@@ -204,3 +288,6 @@ def read_plays(
         metadata=metadata,
         page_metadata=continuation,
     )
+    if not updates and snapshot_id is None:
+        cache.pin(metadata["snapshot_id"], scope, feed)
+    return result

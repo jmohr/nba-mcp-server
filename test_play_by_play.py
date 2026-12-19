@@ -13,7 +13,7 @@ from requests.exceptions import Timeout
 
 import nba_server as nba
 from config import ResponseSettings
-from play_by_play import FeedCache
+from play_by_play import Feed, FeedCache, Filters
 
 GAME = "0022400408"
 OTHER = "0022400409"
@@ -66,10 +66,12 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
         older = await self.call(offset=first["next_offset"])
         self.assertEqual(numbers(older), [2])
         cursor = first["next_cursor"]
+        self.assertTrue(cursor.startswith("pb2."))
         self.assertEqual(older["next_cursor"], cursor)
         idle = await self.call(cursor=cursor)
         self.assertEqual(idle["new_events"], 0)
         self.assertEqual(idle["next_cursor"], cursor)
+        self.assertFalse(idle["history_changed"])
         self.assertFalse(idle["has_more"])
         self.request.assert_called_once()
 
@@ -142,10 +144,19 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_invalid_requests_do_not_fetch(self):
-        cursor = (await self.call())["next_cursor"]
+        first = await self.call()
+        cursor = first["next_cursor"]
+        snapshot = first["snapshot_id"]
         self.request.reset_mock()
         for args in [
             {"cursor": "malformed"},
+            {"cursor": cursor[:-1] + ("0" if cursor[-1] != "0" else "1")},
+            {"snapshot_id": "malformed"},
+            {"snapshot_id": snapshot, "cursor": cursor},
+            {"snapshot_id": snapshot, "since_action_number": 8},
+            {"snapshot_id": snapshot, "game_id": OTHER},
+            {"snapshot_id": snapshot, "scoring_only": True},
+            {"snapshot_id": snapshot, "player_id": 123},
             {"cursor": cursor, "game_id": OTHER},
             {"cursor": cursor, "period": 4},
             {"cursor": cursor, "scoring_only": True},
@@ -167,22 +178,144 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.update()
         with patch.object(nba, "play_feeds", FeedCache(5)):
-            self.assertEqual(numbers(await self.call(cursor=cursor)), [14])
+            result = await self.call(cursor=cursor)
+            self.assertEqual(numbers(result), [14])
+            self.assertFalse(result["history_changed"])
 
-    async def test_revision_of_consumed_history_signals_resync(self):
+    async def test_revision_of_consumed_history_is_advisory(self):
         cursor = (await self.call())["next_cursor"]
         for actions in [
             [play(2, description="edited"), play(8), play(5)],
+            [play(2), play(8), play(5, edited="hidden metadata")],
             [play(2), play(4), play(8), play(5)],
             [play(8), play(2), play(5)],
-            [play(2)],
+            [play(2), play(5)],
         ]:
             with self.subTest(actions=actions):
-                self.actions = actions
+                self.actions = actions + [play(3)]
                 self.update()
                 result = await self.call(cursor=cursor)
-                self.assertTrue(result["resync_required"])
-                self.assertIsNone(result["next_cursor"])
+                self.assertTrue(result["history_changed"])
+                self.assertFalse(result["resync_required"])
+                self.assertEqual(numbers(result), [3])
+                idle = await self.call(cursor=result["next_cursor"])
+                self.assertFalse(idle["history_changed"])
+                self.assertEqual(idle["new_events"], 0)
+
+    async def test_exact_anchor_accepts_lower_numbers_and_idle_corrections(self):
+        self.actions = [play(134), play(136)]
+        self.update()
+        first = await self.call()
+        self.actions.append(play(135))
+        self.update()
+        delta = await self.call(cursor=first["next_cursor"])
+        self.assertEqual(numbers(delta), [135])
+        self.assertEqual(delta["last_action_number"], 135)
+        self.assertFalse(delta["history_changed"])
+        self.actions.insert(0, play(381))
+        self.update()
+        revised = await self.call(cursor=delta["next_cursor"])
+        self.assertTrue(revised["history_changed"])
+        self.assertEqual(revised["new_events"], 0)
+        self.assertNotEqual(revised["next_cursor"], delta["next_cursor"])
+
+    async def test_missing_or_ambiguous_anchor_requires_resync(self):
+        cursor = (await self.call())["next_cursor"]
+        for actions, code in [
+            ([play(2), play(8), play(9)], "anchor_missing"),
+            ([play(5), play(8), play(5)], "anchor_ambiguous"),
+        ]:
+            self.actions = actions
+            self.update()
+            result = await self.call(cursor=cursor)
+            self.assertTrue(result["resync_required"])
+            self.assertEqual(result["reason_code"], code)
+            self.assertIsNone(result["next_cursor"])
+
+    async def test_empty_feed_and_real_action_zero_are_distinct(self):
+        self.actions = []
+        self.update()
+        first = await self.call()
+        self.actions = [play(0), play(2)]
+        self.update()
+        zero = await self.call(cursor=first["next_cursor"], limit=1)
+        self.assertEqual(numbers(zero), [0])
+        self.assertEqual(numbers(await self.call(cursor=zero["next_cursor"])), [2])
+        self.actions = [play(2)]
+        self.update()
+        missing = await self.call(cursor=zero["next_cursor"])
+        self.assertEqual(missing["reason_code"], "anchor_missing")
+
+    async def test_legacy_cursor_upgrades_only_with_matching_prefix(self):
+        original = Feed(GAME, {"game": {"actions": self.actions}})
+        old = f"pb1.{Filters().scope(GAME)}.3.{original.prefixes[3]}"
+        self.actions.append(play(3))
+        self.update()
+        result = await self.call(cursor=old)
+        self.assertEqual(numbers(result), [3])
+        self.assertTrue(result["next_cursor"].startswith("pb2."))
+        self.actions[0] = play(2, description="edited")
+        self.update()
+        stale = await self.call(cursor=old)
+        self.assertTrue(stale["resync_required"])
+        self.assertEqual(stale["reason_code"], "legacy_history_changed")
+
+    async def test_snapshot_pages_stay_frozen_while_updates_move_forward(self):
+        self.actions = [play(n) for n in range(1, 44)] + [play(64)]
+        self.actions.extend(play(n, clock=str(n)) for n in range(69, 88))
+        self.update()
+        first = await self.call(period=1)
+        self.assertEqual(first["total"], 63)
+        self.assertEqual(numbers(first)[-1], 64)
+        self.actions[42] = play(43, description="corrected")
+        self.actions.append(play(88, clock="new"))
+        self.update()
+        live = await self.call(cursor=first["next_cursor"], period=1)
+        self.assertEqual(numbers(live), [88])
+        self.assertTrue(live["history_changed"])
+        self.assertNotIn("snapshot_id", live)
+        self.clock.return_value += 10
+        older = await self.call(
+            snapshot_id=first["snapshot_id"],
+            period=1,
+            offset=first["next_offset"],
+            limit=30,
+            detail="full",
+        )
+        self.assertEqual(numbers(older), list(range(43, 13, -1)))
+        self.assertEqual(older["rows"][0]["description"], "Event 43")
+        for key in (
+            "total",
+            "latest",
+            "snapshot_id",
+            "next_cursor",
+            "last_action_number",
+        ):
+            self.assertEqual(older[key], first[key])
+        self.assertEqual(self.request.call_count, 2)
+        self.assertEqual((await self.call())["total"], 64)
+
+    async def test_snapshot_expires_without_refetch_or_sliding_deadline(self):
+        with patch.object(nba, "play_feeds", FeedCache(0, snapshot_seconds=10)):
+            first = await self.call(limit=1)
+            args = {"snapshot_id": first["snapshot_id"], "offset": 1}
+            self.clock.return_value += 9
+            self.assertEqual(numbers(await self.call(**args)), [8, 2])
+            self.clock.return_value += 1
+            expired = await self.call(**args)
+            self.assertTrue(expired["resync_required"])
+            self.assertEqual(expired["reason_code"], "snapshot_expired")
+            self.request.assert_called_once()
+            self.assertEqual((await self.call(cursor=first["next_cursor"]))["rows"], [])
+
+    async def test_snapshot_count_is_bounded(self):
+        first = await self.call()
+        for _ in range(32):
+            last = await self.call()
+        expired = await self.call(snapshot_id=first["snapshot_id"])
+        self.assertEqual(expired["reason_code"], "snapshot_expired")
+        self.assertEqual(await self.call(snapshot_id=last["snapshot_id"]), last)
+        self.request.assert_called_once()
 
     async def test_character_budget_advances_only_over_delivered_plays(self):
         self.actions = []
@@ -243,10 +376,14 @@ class CacheTests(unittest.TestCase):
 
     def test_cache_config_and_disable(self):
         with patch.dict(
-            "os.environ", NBA_MCP_LIVE_CACHE_SECONDS="0", NBA_MCP_PBP_DEFAULT_LIMIT="12"
+            "os.environ",
+            NBA_MCP_LIVE_CACHE_SECONDS="0",
+            NBA_MCP_PBP_DEFAULT_LIMIT="12",
+            NBA_MCP_PBP_SNAPSHOT_SECONDS="60",
         ):
             settings = ResponseSettings.from_env()
         self.assertEqual(settings.pbp_default_limit, 12)
+        self.assertEqual(settings.pbp_snapshot_seconds, 60)
         cache = FeedCache(settings.live_cache_seconds)
         load = Mock(return_value={"game": {"actions": []}})
         cache.get(GAME, load)
@@ -256,6 +393,8 @@ class CacheTests(unittest.TestCase):
             ResponseSettings(live_cache_seconds=-1)
         with self.assertRaises(ValidationError):
             ResponseSettings(pbp_default_limit=0)
+        with self.assertRaises(ValidationError):
+            ResponseSettings(pbp_snapshot_seconds=0)
 
     def test_invalid_data_is_not_cached(self):
         cache = FeedCache(5)
